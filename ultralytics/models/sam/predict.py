@@ -2477,6 +2477,7 @@ class SAM3VideoPredictor(SAM2VideoPredictor, SAM3Predictor):
 class SAM3VideoSemanticPredictor(SAM3SemanticPredictor):
     """Segment Anything Model 3 (SAM3) Video Semantic Predictor."""
 
+    STREAM_NUM_FRAMES = 2**31 - 1
     HIGH_CONF_THRESH = 0.8
     HIGH_IOU_THRESH = 0.8
     NO_OBJ_LOGIT = -10.0
@@ -2598,6 +2599,23 @@ class SAM3VideoSemanticPredictor(SAM3SemanticPredictor):
         self.interpol_size = self.tracker.model.memory_encoder.mask_downsampler.interpol_size
 
     @staticmethod
+    def _dataset_num_frames(dataset):
+        """Return a finite frame-count upper bound for video and live stream datasets."""
+        frames = getattr(dataset, "frames", SAM3VideoSemanticPredictor.STREAM_NUM_FRAMES)
+        if isinstance(frames, (list, tuple)):
+            frames = frames[0] if frames else SAM3VideoSemanticPredictor.STREAM_NUM_FRAMES
+        if dataset.mode == "stream" or not np.isfinite(frames):
+            return SAM3VideoSemanticPredictor.STREAM_NUM_FRAMES
+        return int(frames)
+
+    @staticmethod
+    def _dataset_frame_idx(dataset):
+        """Return the current 0-based frame index for video and live stream datasets."""
+        if dataset.mode == "stream":
+            return max(int(getattr(dataset, "count", 0)), 0)
+        return dataset.frame - 1  # align frame index to be 0-based
+
+    @staticmethod
     def init_state(predictor):
         """Initialize an inference state for the predictor.
 
@@ -2611,20 +2629,21 @@ class SAM3VideoSemanticPredictor(SAM3SemanticPredictor):
         if len(predictor.inference_state) > 0:  # means initialized
             return
         assert predictor.dataset is not None
-        assert predictor.dataset.mode == "video"
-        num_frames = predictor.dataset.frames
+        assert predictor.dataset.mode in {"video", "stream"}
+        num_frames = predictor._dataset_num_frames(predictor.dataset)
+        per_frame_geometric_prompt = {} if predictor.dataset.mode == "stream" else [None] * num_frames
         inference_state = {
             "num_frames": num_frames,
             "tracker_inference_states": [],
             "tracker_metadata": {},
             "text_prompt": None,
-            "per_frame_geometric_prompt": [None] * num_frames,
+            "per_frame_geometric_prompt": per_frame_geometric_prompt,
         }
         predictor.inference_state = inference_state
 
     def inference(self, im, bboxes=None, labels=None, text: list[str] | None = None, *args, **kwargs):
         """Perform inference on a video sequence with optional prompts."""
-        frame = self.dataset.frame - 1  # align frame index to be 0-based
+        frame = self._dataset_frame_idx(self.dataset)
         self.inference_state["im"] = im  # only pass image for subsequent frames
         if "text_ids" not in self.inference_state:  # first frame processing
             self.add_prompt(frame_idx=frame, text=text, bboxes=bboxes, labels=labels)
@@ -2689,7 +2708,13 @@ class SAM3VideoSemanticPredictor(SAM3SemanticPredictor):
         # prepare inputs
         tracker_states_local = inference_state["tracker_inference_states"]
         has_text_prompt = inference_state["text_prompt"] is not None
-        has_geometric_prompt = inference_state["per_frame_geometric_prompt"][frame_idx] is not None
+        per_frame_geometric_prompt = inference_state["per_frame_geometric_prompt"]
+        geometric_prompt = (
+            per_frame_geometric_prompt.get(frame_idx)
+            if isinstance(per_frame_geometric_prompt, dict)
+            else per_frame_geometric_prompt[frame_idx]
+        )
+        has_geometric_prompt = geometric_prompt is not None
         # run inference for the current frame
         (
             obj_id_to_mask,
@@ -2708,7 +2733,7 @@ class SAM3VideoSemanticPredictor(SAM3SemanticPredictor):
             geometric_prompt=(
                 self._get_dummy_prompt(num_prompts=len(inference_state["text_ids"]))
                 if not has_geometric_prompt
-                else inference_state["per_frame_geometric_prompt"][frame_idx]
+                else geometric_prompt
             ),
             tracker_states_local=tracker_states_local,
             tracker_metadata_prev=inference_state["tracker_metadata"],
